@@ -24,7 +24,7 @@ const SESSION_COOKIE = 'im_session';
 const OAUTH_STATE_COOKIE = 'im_oauth_state';
 const SESSION_DAYS = Number(process.env.SESSION_DAYS || 7);
 const OTP_MINUTES = Number(process.env.OTP_MINUTES || 10);
-const JSON_BACKUP_PATH = path.join(__dirname, 'data', 'entries.json');
+const JSON_BACKUP_PATH = process.env.VERCEL ? path.join('/tmp', 'entries.json') : path.join(__dirname, 'data', 'entries.json');
 const BIN_RETENTION_MS = 120 * 24 * 60 * 60 * 1000;
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const SMTP_USER = process.env.SMTP_USER || process.env.GMAIL_USER || process.env.EMAIL_USER || process.env.MAIL_USER || '';
@@ -34,7 +34,7 @@ const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
 const SMTP_SECURE = String(process.env.SMTP_SECURE || '').toLowerCase() === 'true';
 const EMAIL_FROM = process.env.EMAIL_FROM || process.env.SMTP_FROM || (SMTP_USER ? `Interscale Playbook <${SMTP_USER}>` : 'Interscale Playbook <no-reply@interscale.local>');
 
-if (!MONGODB_URI) {
+if (!MONGODB_URI && !process.env.VERCEL) {
   console.error('\n  Missing MONGODB_URI.');
   console.error('  Add MONGODB_URI to your .env file.\n');
   process.exit(1);
@@ -1162,19 +1162,51 @@ app.use((req, res) => {
   res.status(404).json({ error: 'Not found' });
 });
 
-mongoose.connect(MONGODB_URI)
-  .then(async () => {
-    console.log('  Connected to MongoDB.');
-    bucket = new GridFSBucket(mongoose.connection.db, { bucketName: 'images' });
-    await seedCategories();
-    await ensureAdminUser();
-    await purgeExpiredBin();
-    setInterval(purgeExpiredBin, 60 * 1000).unref();
-    await ensureCategoriesForExistingEntries();
-    await syncEntriesJsonFile();
-    app.listen(PORT, () => console.log(`  Interscale Playbook running on http://localhost:${PORT}\n`));
-  })
-  .catch((err) => {
-    console.error('  MongoDB connection failed:', err.message);
-    process.exit(1);
-  });
+// ---------- Serverless-safe DB connection (cached across invocations) ----------
+// Vercel reuses the Node process across requests when warm, so we cache the
+// Mongoose connection + GridFS bucket instead of reconnecting every time.
+// No existing DB data or files are modified here — only reads + first-run seeds.
+let dbInitPromise = null;
+let lastPurgeAt = 0;
+async function connectDB() {
+  if (mongoose.connection.readyState === 1 && bucket) {
+    // Opportunistic bin cleanup (throttled to ~60s). Replaces setInterval on Vercel,
+    // where a permanently running timer is unreliable. Safe: uses atomic findOneAndDelete.
+    if (Date.now() - lastPurgeAt > 60 * 1000) {
+      lastPurgeAt = Date.now();
+      purgeExpiredBin().catch(() => {});
+    }
+    return;
+  }
+  if (!MONGODB_URI) throw new Error('MONGODB_URI is missing');
+  if (!dbInitPromise) {
+    dbInitPromise = (async () => {
+      await mongoose.connect(MONGODB_URI);
+      bucket = new GridFSBucket(mongoose.connection.db, { bucketName: 'images' });
+      await seedCategories();
+      await ensureAdminUser();
+      await ensureCategoriesForExistingEntries();
+      await syncEntriesJsonFile();
+      await purgeExpiredBin();
+      lastPurgeAt = Date.now();
+    })().catch((e) => { dbInitPromise = null; throw e; });
+  }
+  await dbInitPromise;
+}
+
+module.exports = app;
+module.exports.connectDB = connectDB;
+
+// ---------- Local / long-running startup (not used on Vercel) ----------
+if (require.main === module && !process.env.VERCEL) {
+  connectDB()
+    .then(() => {
+      console.log('  Connected to MongoDB.');
+      setInterval(purgeExpiredBin, 60 * 1000).unref();
+      app.listen(PORT, () => console.log(`  Interscale Playbook running on http://localhost:${PORT}\n`));
+    })
+    .catch((err) => {
+      console.error('  MongoDB connection failed:', err.message);
+      process.exit(1);
+    });
+}

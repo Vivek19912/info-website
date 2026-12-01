@@ -1,5 +1,6 @@
 node_modules
 rough
 .claude
-.envdata/entries.json
 .env
+data/entries.json
+.vercel

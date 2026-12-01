@@ -1241,7 +1241,44 @@ async function chooseImageForQuill(){
   };
   input.click();
 }
-async function uploadImage(dataUrl, filename){ return request('/api/images',{method:'POST',body:JSON.stringify({data:dataUrl,filename})}); }
+// Vercel Hobby has a ~4.5MB serverless request-body limit. Compress large images
+// client-side so uploads stay under it. Small images are sent untouched.
+// Storage stays in MongoDB/GridFS — no provider change.
+const VERCEL_SAFE_BODY_BYTES = 3500000; // ~3.5MB binary, leaves headroom under 4.5MB
+function dataUrlBytes(dataUrl){ const b64=String(dataUrl||'').split(',')[1]||''; return Math.floor(b64.length*3/4); }
+function loadImageForCompress(src){ return new Promise((res,rej)=>{ const im=new Image(); im.onload=()=>res(im); im.onerror=rej; im.src=src; }); }
+async function compressDataUrlIfNeeded(dataUrl){
+  try{
+    if(!/^data:image\//i.test(dataUrl||'')) return dataUrl;
+    if(dataUrlBytes(dataUrl) <= VERCEL_SAFE_BODY_BYTES) return dataUrl;
+    const img=await loadImageForCompress(dataUrl);
+    let w=img.naturalWidth||img.width, h=img.naturalHeight||img.height;
+    if(!w||!h) return dataUrl;
+    const maxDim=1600;
+    const scale=Math.min(1, maxDim/Math.max(w,h));
+    w=Math.round(w*scale); h=Math.round(h*scale);
+    const canvas=document.createElement('canvas'); canvas.width=w; canvas.height=h;
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,w,h);
+    ctx.drawImage(img,0,0,w,h);
+    let q=0.82, out=canvas.toDataURL('image/jpeg',q);
+    while(dataUrlBytes(out)>VERCEL_SAFE_BODY_BYTES && q>0.55){ q-=0.1; out=canvas.toDataURL('image/jpeg',q); }
+    if(dataUrlBytes(out)>VERCEL_SAFE_BODY_BYTES){
+      const w2=Math.max(800,Math.round(w*0.7)), h2=Math.max(600,Math.round(h*0.7));
+      canvas.width=w2; canvas.height=h2;
+      const ctx2=canvas.getContext('2d');
+      ctx2.fillStyle='#ffffff'; ctx2.fillRect(0,0,w2,h2);
+      ctx2.drawImage(img,0,0,w2,h2);
+      out=canvas.toDataURL('image/jpeg',0.78);
+    }
+    return out;
+  }catch(e){ return dataUrl; }
+}
+async function uploadImage(dataUrl, filename){
+  const compressed=await compressDataUrlIfNeeded(dataUrl);
+  if(dataUrlBytes(compressed)>4200000){ throw {error:'Image is too large even after compression. Try a smaller crop or lower-resolution image (keep under ~4MB).'}; }
+  return request('/api/images',{method:'POST',body:JSON.stringify({data:compressed,filename})});
+}
 // Intercept pasted/dropped images: upload to GridFS immediately and insert the URL
 // instead of letting Quill embed a huge base64 blob in the note body.
 function setupImagePasteDrop(q){
@@ -1275,7 +1312,7 @@ async function uploadInlineBase64Images(html){
   const imgs=[...div.querySelectorAll('img')].filter(im=>/^data:image\//i.test(im.getAttribute('src')||''));
   for(const im of imgs){
     try{ const up=await uploadImage(im.getAttribute('src'),'pasted-image'); im.setAttribute('src',up.url); }
-    catch(e){ throw {error:'An embedded image was too large to upload. Keep each image under 25MB.'}; }
+    catch(e){ throw (e && e.error ? e : {error:'An embedded image was too large to upload. Keep each image under 25MB (and under ~4MB for Vercel hosting).'}); }
   }
   return div.innerHTML;
 }
@@ -1402,7 +1439,7 @@ function openCropper(fileOrUrl, onDone){
     const r=btn.dataset.ratio;
     cropper.setAspectRatio(r==='free'?NaN:parseFloat(r));
   });
-  $('#applyCrop').onclick=async()=>{ try{ const canvas=cropper.getCroppedCanvas({width:1200,imageSmoothingQuality:'high'}); const dataUrl=canvas.toDataURL('image/jpeg',.92); close(); await onDone(dataUrl); }catch(e){ toast('Could not process image'); } };
+  $('#applyCrop').onclick=async()=>{ try{ const canvas=cropper.getCroppedCanvas({width:1200,imageSmoothingQuality:'high'}); const dataUrl=canvas.toDataURL('image/jpeg',.82); close(); await onDone(dataUrl); }catch(e){ toast('Could not process image'); } };
 }
 
 /* ─── SETTINGS ─── */
