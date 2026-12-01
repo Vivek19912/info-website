@@ -4,3 +4,6 @@ rough
 .env
 data/entries.json
 .vercel
+
+.vercel
+.env*
